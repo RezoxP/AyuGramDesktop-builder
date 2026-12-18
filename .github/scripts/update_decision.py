@@ -40,6 +40,11 @@ PLATFORM_FLAG = {
 
 DEFAULT_QUIET_MINUTES = 30
 
+# When the last N dispatched builds all failed, auto-dispatching stops
+# entirely until a build succeeds again (manual fix, upstream change) — a
+# deterministic breakage must not burn CI minutes in an endless loop.
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 6
+
 
 def version_to_num(version: str) -> int:
     """'7.2.9' -> 7002009, matching Telegram's AppVersion numbering."""
@@ -71,6 +76,8 @@ def decide(
     busy_count: int,
     minutes_since_last_build,
     quiet_period_minutes: int = DEFAULT_QUIET_MINUTES,
+    consecutive_failures: int = None,
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
 ) -> dict:
     """Pure decision function — no I/O, fully unit-testable."""
     all_flags = {
@@ -88,6 +95,22 @@ def decide(
             "action": "none",
             "platforms": {},
             "reason": f"a build is already running or queued ({busy_count} active)",
+        }
+
+    # Circuit breaker: stop auto-dispatching when the same deterministic
+    # breakage fails N builds in a row; any subsequent success resets the streak.
+    if (
+        consecutive_failures is not None
+        and consecutive_failures >= max_consecutive_failures
+    ):
+        return {
+            "action": "none",
+            "platforms": {},
+            "reason": (
+                f"circuit breaker open: the last {consecutive_failures} build.yml runs "
+                f"all failed — automatic dispatch paused; run a build manually after "
+                f"fixing the cause, and a successful build will re-enable auto-updates"
+            ),
         }
 
     # Brand new upstream version or fresh repository with no release
@@ -254,6 +277,28 @@ def _selftest() -> int:
          dict(upstream_version="7.3.0 beta", latest_release_version="7.2.9",
               manifest={}, busy_count=0, minutes_since_last_build=1),
          "full", "new upstream version"),
+        ("circuit breaker open -> pause auto dispatch",
+         dict(upstream_version="7.2.9", latest_release_version="7.2.9",
+              manifest={"win64": {"stable": {"released": "7002009"}}},
+              busy_count=0, minutes_since_last_build=9999,
+              consecutive_failures=6),
+         "none", "circuit breaker"),
+        ("circuit breaker resets when a build succeeded",
+         dict(upstream_version="7.2.9", latest_release_version="7.2.9",
+              manifest={"win64": {"stable": {"released": "7002009"}},
+                        "win": {"stable": {"released": "7002009"}},
+                        "winarm": {"stable": {"released": "7002009"}},
+                        "mac": {"stable": {"released": "7000009"}},
+                        "armac": {"stable": {"released": "7000009"}},
+                        "linux": {"stable": {"released": "7002009"}}},
+              busy_count=0, minutes_since_last_build=45,
+              consecutive_failures=5),
+         "retry", "build_macos"),
+        ("breaker threshold not reached -> still allowed",
+         dict(upstream_version="7.2.10", latest_release_version="7.2.9",
+              manifest=None, busy_count=0, minutes_since_last_build=1,
+              consecutive_failures=3),
+         "full", "new upstream version"),
     ]
 
     failures = 0
@@ -275,6 +320,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Auto-update dispatch decision engine")
     parser.add_argument("--input", help="Path to a JSON state file (or '-' for stdin)")
     parser.add_argument("--quiet-period-minutes", type=int, default=DEFAULT_QUIET_MINUTES)
+    parser.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        help="Pause auto-dispatch once this many builds failed in a row",
+    )
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
 
@@ -293,6 +344,8 @@ def main() -> int:
         busy_count=int(state.get("busy_count", 0) or 0),
         minutes_since_last_build=state.get("minutes_since_last_build"),
         quiet_period_minutes=args.quiet_period_minutes,
+        consecutive_failures=state.get("consecutive_failures"),
+        max_consecutive_failures=args.max_consecutive_failures,
     )
     print(json.dumps(decision, indent=2))
     return 0

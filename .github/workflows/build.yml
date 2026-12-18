@@ -207,6 +207,8 @@ jobs:
           TOOLSET=""
           if compgen -G "/c/Program Files/Microsoft Visual Studio/*/*/VC/Tools/MSVC/14.44*" > /dev/null 2>&1; then
             TOOLSET="14.44"
+          else
+            echo "::warning::MSVC 14.44 toolset not found; falling back to runner default"
           fi
           echo "MSVC_TOOLSET=$TOOLSET" >> $GITHUB_ENV
           echo "Using MSVC Toolset: ${TOOLSET:-default}"
@@ -226,6 +228,9 @@ jobs:
         with:
           arch: x64
           sdk: ${{ env.SDK }}
+          # 14.44 (v143) is the last Windows 7 compatible MSVC toolset, required
+          # by upstream docs/building-win.md; falls back to default if absent.
+          toolset: ${{ env.MSVC_TOOLSET }}
 
       - name: NuGet sources
         run: |
@@ -288,6 +293,8 @@ jobs:
       - name: Build libraries
         env:
           GYP_MSVS_VERSION: 2022
+          # dump_syms requires ATL and is unused by Telegram (upstream escape hatch).
+          SKIP_DUMPSYMS: '1'
         run: |
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
@@ -318,6 +325,10 @@ jobs:
                     -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' \
                     -o -path '*/objects-*' -o -path '*/cache_keys/*' \
                     -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' \
+                    -o -path '*/src/wallet_engine/*' -o -path '*/tdesktop_rust/out/*' \
+                    -o -path '*/tlottie/*' -o -path '*/wallet-engine/*' \
+                    -o -path '*/tinyasr/*' -o -path '*/tinylid/*' \
+                    -o -path '*/tmath/*' -o -path '*/tmarkdown/*' \
                   ')' \
                   -type f \
                 ')' \
@@ -539,6 +550,8 @@ jobs:
           TOOLSET=""
           if compgen -G "/c/Program Files/Microsoft Visual Studio/*/*/VC/Tools/MSVC/14.44*" > /dev/null 2>&1; then
             TOOLSET="14.44"
+          else
+            echo "::warning::MSVC 14.44 toolset not found; falling back to runner default"
           fi
           echo "MSVC_TOOLSET=$TOOLSET" >> $GITHUB_ENV
           echo "Using MSVC Toolset: ${TOOLSET:-default}"
@@ -558,6 +571,7 @@ jobs:
         with:
           arch: x64_x86
           sdk: ${{ env.SDK }}
+          toolset: ${{ env.MSVC_TOOLSET }}
 
       - name: NuGet sources
         run: |
@@ -621,6 +635,8 @@ jobs:
       - name: Build libraries
         env:
           GYP_MSVS_VERSION: 2022
+          # dump_syms requires ATL and is unused by Telegram (upstream escape hatch).
+          SKIP_DUMPSYMS: '1'
         run: |
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
@@ -651,6 +667,10 @@ jobs:
                     -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' \
                     -o -path '*/objects-*' -o -path '*/cache_keys/*' \
                     -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' \
+                    -o -path '*/src/wallet_engine/*' -o -path '*/tdesktop_rust/out/*' \
+                    -o -path '*/tlottie/*' -o -path '*/wallet-engine/*' \
+                    -o -path '*/tinyasr/*' -o -path '*/tinylid/*' \
+                    -o -path '*/tmath/*' -o -path '*/tmarkdown/*' \
                   ')' \
                   -type f \
                 ')' \
@@ -733,6 +753,11 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_linux_x64 != false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    # packages: write allows pushing the BuildKit layer cache for the
+    # self-built centos_env image to this repository's GHCR namespace.
+    permissions:
+      contents: read
+      packages: write
 
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -748,7 +773,10 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet \
             /opt/ghc /usr/local/graalvm /usr/local/.ghcup \
             /usr/local/share/powershell /usr/local/share/chromium \
-            /usr/local/lib/node_modules 2>/dev/null || true
+            /usr/local/lib/node_modules /usr/share/swift \
+            /usr/local/julia /opt/az /usr/local/share/boost \
+            /usr/share/miniconda /usr/local/aws* 2>/dev/null || true
+          sudo apt-get clean 2>/dev/null || true
           sudo docker image prune --all --force 2>/dev/null || true
 
       - name: Setup Python
@@ -756,7 +784,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Clone AyuGramDesktop and pull Docker image
+      - name: Clone AyuGramDesktop
         env:
           # Optional GitHub mirror of https://gitlab.com/mnauw/cppgir.git —
           # set it as a repository variable (or secret) to bypass gitlab.com,
@@ -764,9 +792,6 @@ jobs:
           CPPGIR_MIRROR: ${{ vars.CPPGIR_MIRROR || secrets.CPPGIR_MIRROR || '' }}
         run: |
           set -e
-          docker pull ghcr.io/telegramdesktop/tdesktop/centos_env:latest &
-          DOCKER_PID=$!
-
           BRANCH="${{ inputs.branch || 'dev' }}"
           git clone --filter=blob:none --depth 1 --branch "$BRANCH" \
             "https://github.com/${{ env.AYUGRAM_REPO }}.git" tdesktop
@@ -799,7 +824,6 @@ jobs:
             echo "cppgir clone failed (attempt $attempt/5) — retrying in $((attempt * 20))s..."
             sleep $((attempt * 20))
           done
-          wait $DOCKER_PID
           echo "UPSTREAM_SHA=$(git -C tdesktop rev-parse HEAD)" >> $GITHUB_ENV
 
       - name: Apply patches
@@ -821,6 +845,59 @@ jobs:
           echo "version_num=$VERSION_NUM" >> $GITHUB_OUTPUT
           echo "upstream_sha=$UPSTREAM_SHA" >> $GITHUB_OUTPUT
 
+      - name: Set up Docker Buildx
+        if: ${{ vars.CENTOS_ENV_IMAGE == '' }}
+        uses: docker/setup-buildx-action@v4
+
+      - name: Prepare centos_env Docker image
+        env:
+          # Optional prebuilt image override (repository variable CENTOS_ENV_IMAGE,
+          # e.g. "ghcr.io/telegramdesktop/tdesktop/centos_env@sha256:<digest>").
+          # When unset, builds the image from the checked-out source's own
+          # Dockerfile (Telegram/build/docker/centos_env/) so the build
+          # environment always matches the source revision being compiled.
+          CENTOS_ENV_IMAGE: ${{ vars.CENTOS_ENV_IMAGE || '' }}
+        run: |
+          set -e
+          if [ -n "$CENTOS_ENV_IMAGE" ]; then
+            echo "Pulling pinned Docker image: $CENTOS_ENV_IMAGE"
+            docker pull "$CENTOS_ENV_IMAGE"
+            echo "CENTOS_ENV_REF=$CENTOS_ENV_IMAGE" >> $GITHUB_ENV
+            docker image inspect "$CENTOS_ENV_IMAGE" --format 'Image digest: {{index .RepoDigests 0}}' || true
+            exit 0
+          fi
+
+          echo "Building centos_env image from the checked-out source..."
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-jinja2 > /dev/null
+
+          cd tdesktop/Telegram/build/docker/centos_env
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY,,}/centos_env-cache"
+          BUILD_ARGS=()
+          if echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin 2>/dev/null; then
+            BUILD_ARGS=(
+              --cache-from "type=registry,ref=$CACHE_REF"
+              --cache-to "type=registry,ref=$CACHE_REF,mode=max"
+            )
+          else
+            echo "::warning::GHCR login failed — building without registry layer cache"
+          fi
+
+          # DEBUG= LTO= ASAN= MINSIZE= => plain Release image, matching tdesktop docker.yml.
+          DEBUG= LTO= ASAN= MINSIZE= python3 gen_dockerfile.py | \
+            docker buildx build \
+              "${BUILD_ARGS[@]}" \
+              --tag ayugram-centos-env:local \
+              --load \
+              -
+          cd "$GITHUB_WORKSPACE"
+
+          # Free BuildKit container cache after exporting to GHCR + loading locally.
+          docker buildx prune --all --force 2>/dev/null || true
+
+          echo "CENTOS_ENV_REF=ayugram-centos-env:local" >> $GITHUB_ENV
+          echo "Self-built centos_env image ready (from upstream $(git -C tdesktop rev-parse --short HEAD))."
+
       - name: Generate stub DesktopPrivate
         run: |
           set -e
@@ -834,23 +911,19 @@ jobs:
           printf 'static const char *AlphaPrivateKey = "%s";\n' \
             "$(random_key)" > "$GITHUB_WORKSPACE/DesktopPrivate/alpha_private.h"
 
-      - name: Enable parallel Docker build
-        run: |
-          # Idempotent: skip if upstream already parallelizes the build.
-          grep -q -- '--parallel' tdesktop/Telegram/build/docker/centos_env/build.sh || \
-            sed -i 's|cmake --build \.\./out.*|cmake --build ../out --config "${CONFIG:-Release}" --target Telegram --parallel $(nproc)|' \
-              tdesktop/Telegram/build/docker/centos_env/build.sh
-
       - name: Build AyuGram
         run: |
+          set -e
           cd tdesktop
+          # KEEP_GOING=1 lets ninja report all failing units in one pass.
           docker run --rm \
             -u "$(id -u)" \
             -v "$PWD:/usr/src/tdesktop" \
             -v "$GITHUB_WORKSPACE/DesktopPrivate:/usr/src/DesktopPrivate" \
             -e CONFIG=Release \
+            -e KEEP_GOING=1 \
             -e CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
-            ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
+            "$CENTOS_ENV_REF" \
             /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
             -D TDESKTOP_API_ID=${{ env.TDESKTOP_API_ID }} \
             -D TDESKTOP_API_HASH=${{ env.TDESKTOP_API_HASH }} \
@@ -1063,6 +1136,10 @@ jobs:
             macOS-arm64-qt-v4-
 
       - name: Build libraries
+        env:
+          # Force system Xcode toolchain so prepare.py does not enter preserved
+          # release mode (CommandLineTools-26.6) just because DesktopPrivate exists.
+          TDESKTOP_MAC_TOOLCHAIN: system
         run: |
           cd "$HOME/TBuild"
           ./tdesktop/Telegram/build/prepare/mac.sh silent
@@ -1266,10 +1343,12 @@ jobs:
           files: release/*
           draft: false
           prerelease: false
+          fail_on_unmatched_files: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Update manifest
+        continue-on-error: true
         env:
           VERSION: ${{ steps.info.outputs.version }}
           VERSION_NUM: ${{ steps.info.outputs.version_num }}
@@ -1281,7 +1360,7 @@ jobs:
           mkdir -p manifest-repo
 
           # Dynamically construct manifest, preserving unbuilt platform entries
-          python3 -c "
+          python3 - <<'PYEOF'
           import json, os, urllib.request
           from pathlib import Path
 
@@ -1289,7 +1368,8 @@ jobs:
           tag = os.environ.get('TAG', '')
           v = os.environ.get('VERSION', '')
           vnum = os.environ.get('VERSION_NUM', '')
-          base = os.environ.get('BASE') or f'https://github.com/{repo}/releases/download/{tag or (\'v\' + v)}'
+          fallback_tag = tag or ('v' + v)
+          base = os.environ.get('BASE') or f'https://github.com/{repo}/releases/download/{fallback_tag}'
 
           # 1. Fetch current manifest to preserve existing platforms if only a subset was built
           m = {}
@@ -1301,7 +1381,7 @@ jobs:
                       m = json.loads(resp.read().decode('utf-8'))
                   print(f'Loaded existing {check_name} manifest successfully.')
                   break
-              except Exception as e:
+              except Exception:
                   continue
           if not m:
               print('Starting fresh manifest.')
@@ -1339,7 +1419,7 @@ jobs:
               with open(f'manifest-repo/{fname}', 'w', encoding='utf-8') as f:
                   json.dump(m, f, indent=2)
                   f.write('\n')
-          "
+          PYEOF
 
           python3 -m json.tool manifest-repo/current > /dev/null
           python3 -m json.tool manifest-repo/current6 > /dev/null
@@ -1352,4 +1432,14 @@ jobs:
           git checkout --orphan update-manifest
           git add current*
           git commit -q -m "Update manifest for ${TAG}"
-          git push -f origin update-manifest
+          for attempt in 1 2 3; do
+            if git push -f origin update-manifest; then
+              echo "Manifest pushed (attempt $attempt)."
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::warning::manifest push failed after 3 attempts — auto-update will repair it"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done

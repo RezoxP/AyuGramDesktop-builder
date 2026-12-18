@@ -342,7 +342,7 @@ class PatchResult:
 def read_file(path: Path) -> tuple[str, bool]:
     raw = path.read_bytes()
     is_crlf = b"\r\n" in raw
-    return raw.decode("utf-8"), is_crlf
+    return raw.decode("utf-8").replace("\r\n", "\n"), is_crlf
 
 
 def write_file(path: Path, content: str, is_crlf: bool, backup: bool = True):
@@ -504,8 +504,7 @@ def patch_zip_updates(root: Path, res: PatchResult, dry: bool):
         return
 
     content, is_crlf = read_file(path)
-    newline = "\r\n" if is_crlf else "\n"
-    patch_block = ZIP_PATCH_BLOCK.replace("\r\n", "\n").replace("\n", newline)
+    patch_block = ZIP_PATCH_BLOCK.replace("\r\n", "\n")
 
     # 1. Ensure zlib_help.h and Unix symlink headers are included
     if SENTINEL_INCLUDE not in content:
@@ -526,7 +525,7 @@ def patch_zip_updates(root: Path, res: PatchResult, dry: bool):
             "#endif // !Q_OS_WIN",
         ]
         lines[insert_at:insert_at] = include_lines
-        content = newline.join(lines) + newline
+        content = "\n".join(lines) + "\n"
 
     # 2. Insert plain zip handler inside UnpackUpdate()
     if SENTINEL_MARKER not in content:
@@ -536,8 +535,7 @@ def patch_zip_updates(root: Path, res: PatchResult, dry: bool):
             return
         content = (
             content[:match.end()]
-            + newline
-            + newline
+            + "\n\n"
             + patch_block
             + content[match.end():]
         )
@@ -927,7 +925,8 @@ def patch_mac_updater(root: Path, res: PatchResult, dry: bool):
         if "u\"tupdates/temp/\"_q + appBundle" in content or "cExeName().endsWith(u\".app\"_q)" in content:
             res.ok(fid, TARGET_UPDATER, "already patched for dynamic app bundle updater path")
         else:
-            old = 'QString curUpdater = (cExeDir() + cExeName() + u"/Contents/Frameworks/Updater"_q);\n\tQFileInfo updater(cWorkingDir() + u"tupdates/temp/Telegram.app/Contents/Frameworks/Updater"_q);'
+            old_tg = 'QString curUpdater = (cExeDir() + cExeName() + u"/Contents/Frameworks/Updater"_q);\n\tQFileInfo updater(cWorkingDir() + u"tupdates/temp/Telegram.app/Contents/Frameworks/Updater"_q);'
+            old_ayu = 'QString curUpdater = (cExeDir() + cExeName() + u"/Contents/Frameworks/Updater"_q);\n\tQFileInfo updater(cWorkingDir() + u"tupdates/temp/AyuGram.app/Contents/Frameworks/Updater"_q);'
             new = (
                 'const auto appBundle = cExeName().endsWith(u".app"_q) ? cExeName() : (cExeName() + u".app"_q);\n'
                 '\tQString curUpdater = (cExeDir() + appBundle + u"/Contents/Frameworks/Updater"_q);\n'
@@ -942,16 +941,13 @@ def patch_mac_updater(root: Path, res: PatchResult, dry: bool):
                 '\t\tupdater.setFile(cWorkingDir() + u"tupdates/temp/Updater"_q);\n'
                 '\t}'
             )
-            if old in content:
+            matched_old = old_ayu if old_ayu in content else (old_tg if old_tg in content else None)
+            if matched_old is not None:
                 if not dry:
-                    write_file(path, content.replace(old, new, 1), is_crlf)
-                res.ok(fid, TARGET_UPDATER, "patched macOS updater to dynamically resolve AyuGram.app bundle")
-            elif old.replace('\n', '\r\n') in content:
-                if not dry:
-                    write_file(path, content.replace(old.replace('\n', '\r\n'), new.replace('\n', '\r\n'), 1), is_crlf)
+                    write_file(path, content.replace(matched_old, new, 1), is_crlf)
                 res.ok(fid, TARGET_UPDATER, "patched macOS updater to dynamically resolve AyuGram.app bundle")
             else:
-                res.warn(fid, TARGET_UPDATER, "anchor for macOS Telegram.app updater path not found")
+                res.warn(fid, TARGET_UPDATER, "anchor for macOS updater path not found")
 
     # Guard Xcode 26 folder.iconcomposer.icon in Telegram/CMakeLists.txt
     cmake_path = root / TARGET_TELEGRAM_CMAKE
@@ -1226,6 +1222,9 @@ def patch_qt_release_only(root: Path, res: PatchResult, dry: bool):
         "CONFIGURATIONS=-release",
     )
 
+    # With -release -force-debug-info, Qt 6 configures single-config Ninja
+    # (CMAKE_BUILD_TYPE=RelWithDebInfo), so passing --config Debug (or Release)
+    # skips installing binaries and breaks qtpaths hard-linking.
     old_qt6_win_build = (
         "    cmake --build . --config Debug\n"
         "    cmake --install . --config Debug\n"
@@ -1233,8 +1232,8 @@ def patch_qt_release_only(root: Path, res: PatchResult, dry: bool):
         "    cmake --install ."
     )
     new_qt6_win_build = (
-        "    cmake --build . --config Release\n"
-        "    cmake --install . --config Release"
+        "    cmake --build .\n"
+        "    cmake --install ."
     )
     if old_qt6_win_build in patched:
         patched = patched.replace(old_qt6_win_build, new_qt6_win_build, 1)
@@ -1263,6 +1262,9 @@ def patch_tlottie_rust(root: Path, res: PatchResult, dry: bool):
             if not dry:
                 write_file(prep_path, content.replace(old_rustup, new_rustup, 1), is_crlf)
             res.ok(fid, TARGET_PREPARE, "added x86_64/i686-pc-windows-msvc targets to rust stage")
+        else:
+            # Upstream uses built-in win7-windows-msvc targets with rust-src (-Z build-std).
+            res.skip(fid, TARGET_PREPARE, "rust stage already uses built-in win7-windows-msvc targets; no rewrite needed")
 
     path = root / TARGET_TLOTTIE
     if not path.exists():

@@ -40,6 +40,9 @@ env:
   UPSTREAM_CHANGELOG: https://raw.githubusercontent.com/AyuGram/AyuGramDesktop/dev/changelog.txt
   MANIFEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/update-manifest/current4
   QUIET_PERIOD_MINUTES: '30'
+  # Auto-dispatch pauses once this many dispatched builds fail in a row
+  # (circuit breaker against deterministically broken upstream states).
+  MAX_CONSECUTIVE_FAILURES: '6'
 
 jobs:
   check:
@@ -116,9 +119,26 @@ jobs:
             echo 'null' > manifest.json
           fi
 
-          BUSY=$(gh run list -R "$GITHUB_REPOSITORY" --workflow=build.yml --json status --limit 30 \
+          BUSY=$(gh run list -R "$GITHUB_REPOSITORY" --workflow=build.yml --json status --limit 30 2>/dev/null \
             | python3 -c "import json, sys; runs = json.loads(sys.stdin.read().strip() or '[]'); print(sum(1 for r in runs if r.get('status') in ('in_progress', 'queued')))")
           echo "Active build.yml runs: $BUSY"
+
+          # Live failure streak of completed build.yml runs (newest first).
+          CONSECUTIVE_FAILURES=$( (gh run list -R "$GITHUB_REPOSITORY" --workflow=build.yml --json conclusion --limit 30 2>/dev/null || echo '[]') \
+            | python3 - <<'PYEOF'
+          import json, sys
+          runs = json.loads(sys.stdin.read().strip() or '[]')
+          n = 0
+          for r in runs:
+              if r.get('conclusion') == 'failure':
+                  n += 1
+              else:
+                  break
+          print(n)
+          PYEOF
+          )
+          echo "Consecutive failed build runs: $CONSECUTIVE_FAILURES"
+          echo "CONSECUTIVE_FAILURES=$CONSECUTIVE_FAILURES" >> $GITHUB_ENV
 
           LAST_RUN_AT=$(gh run list -R "$GITHUB_REPOSITORY" --workflow=build.yml --limit 1 --json updatedAt --jq '.[0].updatedAt // ""' 2>/dev/null || true)
           MINUTES_SINCE=$(LAST_RUN_AT="$LAST_RUN_AT" python3 -c "
@@ -132,9 +152,9 @@ jobs:
           ")
           echo "Minutes since last build run: ${MINUTES_SINCE:-never}"
 
-          python3 - "$UPSTREAM_VERSION" "$RELEASE_VERSION" "$BUSY" "$MINUTES_SINCE" <<'PYEOF' > state.json
+          python3 - "$UPSTREAM_VERSION" "$RELEASE_VERSION" "$BUSY" "$MINUTES_SINCE" "$CONSECUTIVE_FAILURES" <<'PYEOF' > state.json
           import json, sys
-          upstream, release, busy, minutes = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          upstream, release, busy, minutes, failures = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
           manifest = None
           try:
               manifest = json.load(open('manifest.json'))
@@ -146,6 +166,7 @@ jobs:
               'manifest': manifest,
               'busy_count': int(busy or 0),
               'minutes_since_last_build': None if minutes in ('', 'null') else int(minutes),
+              'consecutive_failures': int(failures or 0),
           }
           json.dump(state, sys.stdout, indent=2)
           PYEOF
@@ -158,7 +179,8 @@ jobs:
           set -e
           python3 .github/scripts/update_decision.py \
             --input state.json \
-            --quiet-period-minutes "$QUIET_PERIOD_MINUTES" > decision.json
+            --quiet-period-minutes "$QUIET_PERIOD_MINUTES" \
+            --max-consecutive-failures "$MAX_CONSECUTIVE_FAILURES" > decision.json
           cat decision.json
           ACTION=$(python3 -c "import json; print(json.load(open('decision.json'))['action'])")
           REASON=$(python3 -c "import json; print(json.load(open('decision.json'))['reason'])")
@@ -208,4 +230,5 @@ jobs:
             echo "| Upstream Version File | \`${UPSTREAM_VERSION_FILE}\` |"
             echo "| Upstream Changelog | \`${UPSTREAM_CHANGELOG}\` |"
             echo "| Update Manifest | \`${MANIFEST_URL}\` |"
+            echo "| Consecutive failed builds | ${CONSECUTIVE_FAILURES:-0} (breaker at ${MAX_CONSECUTIVE_FAILURES}) |"
           } >> "$GITHUB_STEP_SUMMARY"
